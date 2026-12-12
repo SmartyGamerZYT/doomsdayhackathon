@@ -48,11 +48,6 @@ export default async function handler(req, res) {
       token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES parasight_users(id) ON DELETE CASCADE,
       expires_at TIMESTAMPTZ NOT NULL
     )`);
-    await sql.query(`CREATE TABLE IF NOT EXISTS parasight_password_resets (
-      token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES parasight_users(id) ON DELETE CASCADE,
-      expires_at TIMESTAMPTZ NOT NULL
-    )`);
-
     if (req.method === 'GET' && action === 'me') {
       const token = cookieValue(req, SESSION_COOKIE);
       if (!token) return reply(res, 200, { user: null });
@@ -87,34 +82,6 @@ export default async function handler(req, res) {
       const user = rows[0];
       if (action === 'admin-login' && user.role !== 'admin') return reply(res, 403, { error: 'This account does not have administrator access.' });
       return await createSession(sql, res, user);
-    }
-
-    if (action === 'forgot') {
-      if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM || !process.env.APP_URL) return reply(res, 503, { error: 'Password reset email is not configured yet. Add the Resend settings in Vercel.' });
-      const email = String(body.email || '').trim().toLowerCase();
-      const rows = await sql.query('SELECT id,email,name FROM parasight_users WHERE email=$1 LIMIT 1', [email]);
-      if (rows.length) {
-        const token = randomBytes(32).toString('base64url');
-        await sql.query('INSERT INTO parasight_password_resets (token_hash,user_id,expires_at) VALUES ($1,$2,NOW()+INTERVAL \'30 minutes\')', [hashToken(token), rows[0].id]);
-        const resetUrl = `${process.env.APP_URL.replace(/\/$/, '')}/?reset=${encodeURIComponent(token)}`;
-        const safeName = rows[0].name.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-        const sent = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ from: process.env.EMAIL_FROM, to: [rows[0].email], subject: 'Reset your ParaSight AI password', html: `<p>Hello ${safeName},</p><p><a href="${resetUrl}">Choose a new password</a></p><p>This link expires in 30 minutes. If you did not request this, ignore this email.</p>` }) });
-        if (!sent.ok) return reply(res, 502, { error: 'Could not send the reset email. Check your email provider setup.' });
-      }
-      return reply(res, 200, { message: 'If the account exists, a password reset link has been sent.' });
-    }
-
-    if (action === 'reset') {
-      const token = String(body.token || '');
-      const password = String(body.password || '');
-      if (password.length < 10) return reply(res, 400, { error: 'Choose a password with at least 10 characters.' });
-      const rows = await sql.query('SELECT user_id FROM parasight_password_resets WHERE token_hash=$1 AND expires_at>NOW() LIMIT 1', [hashToken(token)]);
-      if (!rows.length) return reply(res, 400, { error: 'This reset link is invalid or expired. Request a new one.' });
-      await sql.query('UPDATE parasight_users SET password_hash=$1 WHERE id=$2', [await passwordHash(password), rows[0].user_id]);
-      await sql.query('DELETE FROM parasight_password_resets WHERE user_id=$1', [rows[0].user_id]);
-      await sql.query('DELETE FROM parasight_sessions WHERE user_id=$1', [rows[0].user_id]);
-      clearSessionCookie(res);
-      return reply(res, 200, { message: 'Password changed. Sign in with your new password.' });
     }
 
     return reply(res, 404, { error: 'Not found' });

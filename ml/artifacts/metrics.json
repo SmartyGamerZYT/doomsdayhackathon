@@ -1,0 +1,42 @@
+{
+  "validation": {
+    "threshold": 0.36172185676002505,
+    "accuracy": 0.975609756097561,
+    "sensitivity": 0.9512411347517731,
+    "specificity": 0.9886309805779252,
+    "auc": 0.9936670799023017,
+    "true_positive": 1073,
+    "false_negative": 55,
+    "true_negative": 2087,
+    "false_positive": 24
+  },
+  "test": {
+    "threshold": 0.36172185676002505,
+    "accuracy": 0.9627329192546584,
+    "sensitivity": 0.9377470355731226,
+    "specificity": 0.975085490962384,
+    "auc": 0.9877826608301747,
+    "true_positive": 949,
+    "false_negative": 63,
+    "true_negative": 1996,
+    "false_positive": 51
+  },
+  "split_seed": 42,
+  "split_method": "source-group split",
+  "image_size": 64,
+  "class_names": [
+    "Uninfected",
+    "Parasitized"
+  ],
+  "dataset": {
+    "train": 21260,
+    "val": 3239,
+    "test": 3059
+  },
+  "source_groups": {
+    "train": 140,
+    "val": 30,
+    "test": 30
+  },
+  "warning": "Research prototype only; not clinically validated; human confirmation required."
+}
