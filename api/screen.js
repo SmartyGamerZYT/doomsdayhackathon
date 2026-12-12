@@ -1,3 +1,5 @@
+import { createHmac, randomUUID } from 'node:crypto';
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
   const modelUrl = process.env.MODEL_API_URL?.replace(/\/$/, '');
@@ -14,7 +16,17 @@ export default async function handler(req, res) {
     const response = await fetch(`${modelUrl}/predict`, { method: 'POST', headers: { 'X-API-Key': modelKey }, body: form, signal: AbortSignal.timeout(25000) });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) return res.status(response.status).json({ error: data.detail || 'The screening service could not process this image.' });
-    return res.status(200).json(data);
+    const report = {
+      id: randomUUID(),
+      createdAt: new Date().toISOString(),
+      result: data.result,
+      confidence: data.confidence,
+      probability_parasitized: data.probability_parasitized,
+      human_review_required: true,
+    };
+    const encoded = Buffer.from(JSON.stringify(report)).toString('base64url');
+    const signature = createHmac('sha256', modelKey).update(encoded).digest('base64url');
+    return res.status(200).json({ ...data, reportId: report.id, reportCreatedAt: report.createdAt, reportToken: `${encoded}.${signature}` });
   } catch {
     return res.status(502).json({ error: 'The screening service is unavailable. Please try again later.' });
   }

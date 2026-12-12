@@ -1,10 +1,18 @@
 import io
 import os
+import asyncio
+import hmac
+import math
+import json
+import re
+import time
 from pathlib import Path
 
+import httpx
 import numpy as np
 import torch
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
 from PIL import Image, UnidentifiedImageError
 from torch import nn
 
@@ -32,6 +40,136 @@ class SmearCNN(nn.Module):
 app = FastAPI(title="ParaSight AI screening service", version="0.1.0")
 model = None
 threshold = 0.5
+place_cache: dict[str, tuple[float, dict]] = {}
+nominatim_lock = asyncio.Lock()
+last_nominatim_request = 0.0
+call_rooms: dict[str, set[WebSocket]] = {}
+
+
+class PlaceSearch(BaseModel):
+    query: str | None = Field(default=None, max_length=100)
+    coordinates: dict[str, float] | None = None
+
+
+def distance_km(a_lat: float, a_lon: float, b_lat: float, b_lon: float) -> float:
+    radians = math.radians
+    d_lat = radians(b_lat - a_lat)
+    d_lon = radians(b_lon - a_lon)
+    value = math.sin(d_lat / 2) ** 2 + math.cos(radians(a_lat)) * math.cos(radians(b_lat)) * math.sin(d_lon / 2) ** 2
+    return 6371 * 2 * math.atan2(math.sqrt(value), math.sqrt(1 - value))
+
+
+@app.post("/places/search")
+async def search_places(payload: PlaceSearch, x_api_key: str | None = Header(default=None)):
+    expected_key = os.getenv("MODEL_API_KEY")
+    if not expected_key or not x_api_key or not hmac.compare_digest(x_api_key, expected_key):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    query_text = (payload.query or "").strip()
+    coordinates = payload.coordinates
+    if not coordinates and not query_text:
+        raise HTTPException(status_code=400, detail="Enter an area or allow location access.")
+
+    cache_key = f"q:{query_text.casefold()}" if not coordinates else f"xy:{coordinates.get('lat', 0):.3f}:{coordinates.get('lon', 0):.3f}"
+    cached = place_cache.get(cache_key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+
+    global last_nominatim_request
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=8.0), headers={"User-Agent": "ParaSightAI/0.2 (https://doomsdayhackathon.vercel.app)", "Referer": "https://doomsdayhackathon.vercel.app/"}) as client:
+        if coordinates:
+            lat = float(coordinates.get("lat", 0))
+            lon = float(coordinates.get("lon", 0))
+            center_name = "Your approximate location"
+        else:
+            async with nominatim_lock:
+                wait_for = 1.0 - (time.monotonic() - last_nominatim_request)
+                if wait_for > 0:
+                    await asyncio.sleep(wait_for)
+                last_nominatim_request = time.monotonic()
+                try:
+                    geocode = await client.get("https://nominatim.openstreetmap.org/search", params={"format": "jsonv2", "limit": 1, "q": query_text})
+                    geocode.raise_for_status()
+                    matches = geocode.json()
+                except httpx.HTTPError:
+                    raise HTTPException(status_code=502, detail="Area lookup is unavailable. Try again shortly.")
+            if not matches:
+                raise HTTPException(status_code=404, detail="No matching area found. Try a nearby town or district.")
+            lat, lon = float(matches[0]["lat"]), float(matches[0]["lon"])
+            center_name = ", ".join(matches[0].get("display_name", query_text).split(",")[:3])
+
+    overpass_query = f'[out:json][timeout:25];(nwr(around:7000,{lat},{lon})["amenity"~"^(clinic|hospital|doctors)$"];nwr(around:7000,{lat},{lon})["healthcare"~"^(clinic|hospital|doctor|laboratory|diagnostic_centre)$"];nwr(around:7000,{lat},{lon})["healthcare:speciality"~"^(clinical_pathology|laboratory)$"];);out center tags 60;'
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=8.0), headers={"User-Agent": "ParaSightAI/0.2 (https://doomsdayhackathon.vercel.app)"}) as client:
+            response = await client.post("https://overpass-api.de/api/interpreter", data={"data": overpass_query})
+            response.raise_for_status()
+            elements = response.json().get("elements", [])
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Nearby facility search is unavailable. Try again shortly.")
+
+    places = []
+    seen = set()
+    for element in elements:
+        tags = element.get("tags", {})
+        raw_lat = element.get("lat", (element.get("center") or {}).get("lat"))
+        raw_lon = element.get("lon", (element.get("center") or {}).get("lon"))
+        if not raw_lat or not raw_lon or not tags.get("name"):
+            continue
+        identity = f"{element.get('type')}:{element.get('id')}"
+        if identity in seen:
+            continue
+        seen.add(identity)
+        place_lat, place_lon = float(raw_lat), float(raw_lon)
+        category = tags.get("healthcare") or tags.get("amenity") or tags.get("healthcare:speciality") or "medical facility"
+        address = ", ".join(filter(None, [tags.get("addr:housenumber"), tags.get("addr:street"), tags.get("addr:suburb"), tags.get("addr:city")]))
+        places.append({"id": identity, "name": tags.get("name"), "type": category.replace("_", " "), "address": address or "Address not listed in OpenStreetMap", "lat": place_lat, "lon": place_lon, "phone": tags.get("phone") or tags.get("contact:phone") or "", "hours": tags.get("opening_hours") or "", "distance": round(distance_km(lat, lon, place_lat, place_lon), 2)})
+    places.sort(key=lambda item: item["distance"])
+    result = {"center": {"lat": lat, "lon": lon}, "centerName": center_name, "places": places}
+    place_cache[cache_key] = (time.monotonic() + 3600, result)
+    return result
+
+
+@app.websocket("/signal/{room_id}")
+async def call_signaling(websocket: WebSocket, room_id: str):
+    origin = websocket.headers.get("origin", "")
+    allowed_origin = re.fullmatch(r"https://doomsdayhackathon(?:-[a-z0-9-]+)?\.vercel\.app|http://localhost:\d+", origin)
+    if not allowed_origin or not re.fullmatch(r"[a-f0-9-]{32,36}", room_id) or len(call_rooms.get(room_id, set())) >= 2:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    peers = call_rooms.setdefault(room_id, set())
+    peers.add(websocket)
+    if len(peers) == 2:
+        for peer in tuple(peers):
+            await peer.send_json({"type": "peer-joined"})
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            if len(raw_message) > 131072:
+                await websocket.close(code=1009)
+                break
+            try:
+                message = json.loads(raw_message)
+            except json.JSONDecodeError:
+                continue
+            if message.get("type") not in {"offer", "answer", "ice-candidate", "hangup"}:
+                continue
+            for peer in tuple(peers):
+                if peer is not websocket:
+                    await peer.send_json(message)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        peers.discard(websocket)
+        for peer in tuple(peers):
+            try:
+                await peer.send_json({"type": "peer-left"})
+            except Exception:
+                peers.discard(peer)
+        if not peers:
+            call_rooms.pop(room_id, None)
 
 
 @app.on_event("startup")

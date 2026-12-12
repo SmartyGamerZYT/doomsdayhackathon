@@ -1,6 +1,11 @@
 {
   "rewrites": [
     { "source": "/api/chat", "destination": "/api/chat.js" },
+    { "source": "/api/places", "destination": "/api/places.js" },
+    { "source": "/api/verify-report", "destination": "/api/verify-report.js" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
-  ]
+  ],
+  "functions": {
+    "api/places.js": { "maxDuration": 60 }
+  }
 }
