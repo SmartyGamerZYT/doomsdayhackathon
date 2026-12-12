@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.vercel/
+.env
+.env.*
+!.env.example
+New Text Document.txt
+*.pem
+*.key
+.DS_Store
+npm-debug.log*
