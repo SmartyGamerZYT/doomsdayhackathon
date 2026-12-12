@@ -5,10 +5,11 @@ export default async function handler(req, res) {
   if (!modelUrl || !modelKey) return res.status(503).json({ error: 'Nearby place search is not configured.' });
 
   try {
-    const response = await fetch(`${modelUrl}/places/search`, {
+    const route = req.body?.action === 'suggest' ? 'suggest' : 'search';
+    const response = await fetch(`${modelUrl}/places/${route}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-API-Key': modelKey },
-      body: JSON.stringify(req.body || {}),
+      body: JSON.stringify({ ...req.body, action: undefined }),
       signal: AbortSignal.timeout(35000),
     });
     const data = await response.json().catch(() => ({}));

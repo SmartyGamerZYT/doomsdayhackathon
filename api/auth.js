@@ -78,10 +78,15 @@ export default async function handler(req, res) {
         await sql.query(`CREATE TABLE IF NOT EXISTS parasight_doctor_profiles (
           user_id BIGINT PRIMARY KEY REFERENCES parasight_users(id) ON DELETE CASCADE,
           specialty TEXT NOT NULL, license_number TEXT NOT NULL, clinic TEXT NOT NULL,
-          bio TEXT NOT NULL DEFAULT '', verification_status TEXT NOT NULL DEFAULT 'unverified',
+          bio TEXT NOT NULL DEFAULT '', experience_years INTEGER NOT NULL DEFAULT 0,
+          consultation_fee NUMERIC(10,2) NOT NULL DEFAULT 0,
+          verification_status TEXT NOT NULL DEFAULT 'unverified',
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`);
-        await sql.query('INSERT INTO parasight_doctor_profiles(user_id,specialty,license_number,clinic,bio) VALUES($1,$2,$3,$4,$5)', [rows[0].id, String(body.specialty).trim().slice(0, 100), String(body.licenseNumber).trim().slice(0, 120), String(body.clinic).trim().slice(0, 160), String(body.bio || '').trim().slice(0, 1000)]);
+        await sql.query('ALTER TABLE parasight_doctor_profiles ADD COLUMN IF NOT EXISTS experience_years INTEGER NOT NULL DEFAULT 0');
+        await sql.query('ALTER TABLE parasight_doctor_profiles ADD COLUMN IF NOT EXISTS consultation_fee NUMERIC(10,2) NOT NULL DEFAULT 0');
+        await sql.query(`INSERT INTO parasight_doctor_profiles(user_id,specialty,license_number,clinic,bio,experience_years,consultation_fee)
+          VALUES($1,$2,$3,$4,$5,$6,$7)`, [rows[0].id, String(body.specialty).trim().slice(0, 100), String(body.licenseNumber).trim().slice(0, 120), String(body.clinic).trim().slice(0, 160), String(body.bio || '').trim().slice(0, 1000), Math.max(0, Math.min(80, Number(body.experienceYears) || 0)), Math.max(0, Math.min(1000000, Number(body.consultationFee) || 0))]);
       }
       return await createSession(sql, res, rows[0]);
     }

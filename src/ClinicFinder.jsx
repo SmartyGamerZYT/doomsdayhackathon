@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { MapContainer, Marker, Popup, TileLayer } from 'react-leaflet';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { MapContainer, Marker, Popup, TileLayer, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
 import markerIcon from 'leaflet/dist/images/marker-icon.png';
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
@@ -9,6 +9,11 @@ import 'leaflet/dist/leaflet.css';
 const marker = new L.Icon({ iconUrl: markerIcon, iconRetinaUrl: markerIcon2x, shadowUrl: markerShadow, iconSize: [25, 41], iconAnchor: [12, 41], popupAnchor: [1, -34], shadowSize: [41, 41] });
 const searchCache = new Map();
 
+function MapClickHandler({ onPick }) {
+  useMapEvents({ click(event) { onPick(event.latlng); } });
+  return null;
+}
+
 export default function ClinicFinder({ onBook }) {
   const [query, setQuery] = useState('');
   const [center, setCenter] = useState(null);
@@ -16,20 +21,37 @@ export default function ClinicFinder({ onBook }) {
   const [centerName, setCenterName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [suggestions, setSuggestions] = useState([]);
+  const selectedSuggestion = useRef('');
 
   const mapCenter = useMemo(() => center ? [center.lat, center.lon] : null, [center]);
 
-  async function searchNearby({ searchText, coordinates }) {
+  useEffect(() => {
+    const term = query.trim();
+    if (term && term === selectedSuggestion.current) { setSuggestions([]); return undefined; }
+    if (term.length < 3) { setSuggestions([]); return undefined; }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const response = await fetch('/api/places', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'suggest', query: term }), signal: controller.signal });
+        const data = await response.json();
+        if (response.ok) setSuggestions(data.suggestions || []);
+      } catch { if (!controller.signal.aborted) setSuggestions([]); }
+    }, 700);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query]);
+
+  async function searchNearby({ searchText, coordinates, label }) {
     setBusy(true);
     setError('');
     setPlaces([]);
     try {
       const term = (searchText || '').trim();
       if (!coordinates && !term) throw new Error('Enter a city or neighborhood, or use your location.');
-      const cacheKey = coordinates ? `xy:${coordinates.lat.toFixed(3)}:${coordinates.lon.toFixed(3)}` : `q:${term.toLowerCase()}`;
+      const cacheKey = coordinates ? `xy:${coordinates.lat.toFixed(3)}:${coordinates.lon.toFixed(3)}:${label || ""}` : `q:${term.toLowerCase()}`;
       let data = searchCache.get(cacheKey);
       if (!data) {
-        const response = await fetch('/api/places', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(coordinates ? { coordinates } : { query: term }), signal: AbortSignal.timeout(40000) });
+        const response = await fetch('/api/places', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(coordinates ? { coordinates, label } : { query: term }), signal: AbortSignal.timeout(40000) });
         data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || 'Nearby facility search failed. Try again shortly.');
         searchCache.set(cacheKey, data);
@@ -54,7 +76,7 @@ export default function ClinicFinder({ onBook }) {
     if (!navigator.geolocation) { setError('Location is not available in this browser. Search by city or neighborhood.'); return; }
     setError('');
     navigator.geolocation.getCurrentPosition(
-      position => searchNearby({ coordinates: { lat: position.coords.latitude, lon: position.coords.longitude } }),
+      position => { setQuery(''); setSuggestions([]); searchNearby({ coordinates: { lat: position.coords.latitude, lon: position.coords.longitude }, label: 'Your approximate location' }); },
       () => setError('Location permission was not granted. Search by city or neighborhood instead.'),
       { enableHighAccuracy: false, timeout: 12000, maximumAge: 60000 },
     );
@@ -63,7 +85,7 @@ export default function ClinicFinder({ onBook }) {
   return <div className="clinic-finder">
     <div className="portal-card map-search clinic-search-card">
       <form onSubmit={submitSearch}>
-        <label>Search by area or city<input value={query} onChange={event => setQuery(event.target.value)} placeholder="Neighborhood, city, or postal code" autoComplete="off"/></label>
+        <label className="map-autocomplete">Search by area or city<input value={query} onChange={event => { selectedSuggestion.current='';setQuery(event.target.value); }} placeholder="Neighborhood, city, or postal code" autoComplete="off" role="combobox" aria-expanded={suggestions.length>0} aria-controls="clinic-location-suggestions" onKeyDown={event=>{if(event.key==='Escape')setSuggestions([]);if(event.key==='ArrowDown'&&suggestions.length){event.preventDefault();document.getElementById('clinic-location-suggestions')?.querySelector('button')?.focus()}}}/>{suggestions.length>0&&<div id="clinic-location-suggestions" className="location-suggestions" role="listbox">{suggestions.map(item=><button key={`${item.lat}:${item.lon}`} type="button" role="option" onClick={()=>{selectedSuggestion.current=item.label;setQuery(item.label);setSuggestions([]);searchNearby({coordinates:{lat:item.lat,lon:item.lon},label:item.label})}}>{item.label}</button>)}</div>}</label>
         <button className="button-primary" type="submit" disabled={busy}>{busy ? 'Searching…' : 'Search nearby'}</button>
         <button type="button" className="button-secondary" onClick={useMyLocation} disabled={busy}>Use my location</button>
       </form>
@@ -80,6 +102,7 @@ export default function ClinicFinder({ onBook }) {
       </section>
       <div className="clinic-map-wrap">
         <MapContainer key={`${center.lat.toFixed(5)}:${center.lon.toFixed(5)}`} center={mapCenter} zoom={13} scrollWheelZoom className="clinic-map">
+          <MapClickHandler onPick={point=>searchNearby({coordinates:{lat:point.lat,lon:point.lng},label:'Selected map area'})}/>
           <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors' url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"/>
           <Marker position={mapCenter} icon={marker}><Popup>{centerName}</Popup></Marker>
           {places.map(place => <Marker key={place.id} position={[place.lat, place.lon]} icon={marker}><Popup><b>{place.name}</b><br/>{place.type}<br/>{place.distance.toFixed(1)} km away</Popup></Marker>)}
