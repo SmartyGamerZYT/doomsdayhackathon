@@ -69,9 +69,25 @@ export default async function handler(req, res) {
       const name = String(body.name || '').trim().slice(0, 100);
       const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
       const password = String(body.password || '');
+      const role = body.role === 'doctor' ? 'doctor' : 'patient';
       if (!name || !/^\S+@\S+\.\S+$/.test(email) || password.length < 10) return reply(res, 400, { error: 'Enter your name, a valid email, and a password with at least 10 characters.' });
-      const rows = await sql.query('INSERT INTO parasight_users (name,email,password_hash) VALUES ($1,$2,$3) ON CONFLICT (email) DO NOTHING RETURNING id,name,email,role', [name, email, await passwordHash(password)]);
+      if (role === 'doctor' && (!String(body.specialty || '').trim() || !String(body.licenseNumber || '').trim() || !String(body.clinic || '').trim())) return reply(res, 400, { error: 'Doctor registration requires specialty, registration/license number, and clinic.' });
+      const rows = await sql.query('INSERT INTO parasight_users (name,email,password_hash,role) VALUES ($1,$2,$3,$4) ON CONFLICT (email) DO NOTHING RETURNING id,name,email,role', [name, email, await passwordHash(password), role]);
       if (!rows.length) return reply(res, 409, { error: 'An account already exists for that email. Please sign in.' });
+      if (role === 'doctor') {
+        await sql.query(`CREATE TABLE IF NOT EXISTS parasight_doctor_profiles (
+          user_id BIGINT PRIMARY KEY REFERENCES parasight_users(id) ON DELETE CASCADE,
+          specialty TEXT NOT NULL, license_number TEXT NOT NULL, clinic TEXT NOT NULL,
+          bio TEXT NOT NULL DEFAULT '', experience_years INTEGER NOT NULL DEFAULT 0,
+          consultation_fee NUMERIC(10,2) NOT NULL DEFAULT 0,
+          verification_status TEXT NOT NULL DEFAULT 'unverified',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`);
+        await sql.query('ALTER TABLE parasight_doctor_profiles ADD COLUMN IF NOT EXISTS experience_years INTEGER NOT NULL DEFAULT 0');
+        await sql.query('ALTER TABLE parasight_doctor_profiles ADD COLUMN IF NOT EXISTS consultation_fee NUMERIC(10,2) NOT NULL DEFAULT 0');
+        await sql.query(`INSERT INTO parasight_doctor_profiles(user_id,specialty,license_number,clinic,bio,experience_years,consultation_fee)
+          VALUES($1,$2,$3,$4,$5,$6,$7)`, [rows[0].id, String(body.specialty).trim().slice(0, 100), String(body.licenseNumber).trim().slice(0, 120), String(body.clinic).trim().slice(0, 160), String(body.bio || '').trim().slice(0, 1000), Math.max(0, Math.min(80, Number(body.experienceYears) || 0)), Math.max(0, Math.min(1000000, Number(body.consultationFee) || 0))]);
+      }
       return await createSession(sql, res, rows[0]);
     }
 

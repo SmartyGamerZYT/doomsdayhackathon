@@ -49,6 +49,41 @@ call_rooms: dict[str, set[WebSocket]] = {}
 class PlaceSearch(BaseModel):
     query: str | None = Field(default=None, max_length=100)
     coordinates: dict[str, float] | None = None
+    label: str | None = Field(default=None, max_length=180)
+
+
+def valid_places_key(x_api_key: str | None) -> bool:
+    expected_key = os.getenv("MODEL_API_KEY")
+    return bool(expected_key and x_api_key and hmac.compare_digest(x_api_key, expected_key))
+
+
+@app.post("/places/suggest")
+async def suggest_places(payload: PlaceSearch, x_api_key: str | None = Header(default=None)):
+    if not valid_places_key(x_api_key):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    query = (payload.query or "").strip()
+    if len(query) < 3:
+        return {"suggestions": []}
+    cache_key = f"suggest:{query.casefold()}"
+    cached = place_cache.get(cache_key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+    global last_nominatim_request
+    async with nominatim_lock:
+        wait_for = 1.0 - (time.monotonic() - last_nominatim_request)
+        if wait_for > 0:
+            await asyncio.sleep(wait_for)
+        last_nominatim_request = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": "ParaSightAI/0.2 (https://doomsdayhackathon.vercel.app)"}) as client:
+                response = await client.get("https://nominatim.openstreetmap.org/search", params={"format": "jsonv2", "limit": 5, "q": query})
+                response.raise_for_status()
+                results = response.json()
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="Place suggestions are unavailable. Try again shortly.")
+    result = {"suggestions": [{"label": item.get("display_name", query), "lat": float(item["lat"]), "lon": float(item["lon"])} for item in results]}
+    place_cache[cache_key] = (time.monotonic() + 900, result)
+    return result
 
 
 def distance_km(a_lat: float, a_lon: float, b_lat: float, b_lon: float) -> float:
@@ -61,8 +96,7 @@ def distance_km(a_lat: float, a_lon: float, b_lat: float, b_lon: float) -> float
 
 @app.post("/places/search")
 async def search_places(payload: PlaceSearch, x_api_key: str | None = Header(default=None)):
-    expected_key = os.getenv("MODEL_API_KEY")
-    if not expected_key or not x_api_key or not hmac.compare_digest(x_api_key, expected_key):
+    if not valid_places_key(x_api_key):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     query_text = (payload.query or "").strip()
@@ -80,7 +114,7 @@ async def search_places(payload: PlaceSearch, x_api_key: str | None = Header(def
         if coordinates:
             lat = float(coordinates.get("lat", 0))
             lon = float(coordinates.get("lon", 0))
-            center_name = "Your approximate location"
+            center_name = (payload.label or "Your approximate location")[:180]
         else:
             async with nominatim_lock:
                 wait_for = 1.0 - (time.monotonic() - last_nominatim_request)
