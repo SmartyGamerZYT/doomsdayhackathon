@@ -76,7 +76,10 @@ async def suggest_places(payload: PlaceSearch, x_api_key: str | None = Header(de
         last_nominatim_request = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": "ParaSightAI/0.2 (https://doomsdayhackathon.vercel.app)"}) as client:
-                response = await client.get("https://nominatim.openstreetmap.org/search", params={"format": "jsonv2", "limit": 5, "q": query})
+                params = {"format": "jsonv2", "limit": 5, "q": query, "accept-language": "en"}
+                if query.isdigit():
+                    params["countrycodes"] = "in"
+                response = await client.get("https://nominatim.openstreetmap.org/search", params=params)
                 response.raise_for_status()
                 results = response.json()
         except httpx.HTTPError:
@@ -122,7 +125,10 @@ async def search_places(payload: PlaceSearch, x_api_key: str | None = Header(def
                     await asyncio.sleep(wait_for)
                 last_nominatim_request = time.monotonic()
                 try:
-                    geocode = await client.get("https://nominatim.openstreetmap.org/search", params={"format": "jsonv2", "limit": 1, "q": query_text})
+                    params = {"format": "jsonv2", "limit": 1, "q": query_text, "accept-language": "en"}
+                    if query_text.isdigit():
+                        params["countrycodes"] = "in"
+                    geocode = await client.get("https://nominatim.openstreetmap.org/search", params=params)
                     geocode.raise_for_status()
                     matches = geocode.json()
                 except httpx.HTTPError:
@@ -132,31 +138,47 @@ async def search_places(payload: PlaceSearch, x_api_key: str | None = Header(def
             lat, lon = float(matches[0]["lat"]), float(matches[0]["lon"])
             center_name = ", ".join(matches[0].get("display_name", query_text).split(",")[:3])
 
-    overpass_query = f'[out:json][timeout:25];(nwr(around:7000,{lat},{lon})["amenity"~"^(clinic|hospital|doctors)$"];nwr(around:7000,{lat},{lon})["healthcare"~"^(clinic|hospital|doctor|laboratory|diagnostic_centre)$"];nwr(around:7000,{lat},{lon})["healthcare:speciality"~"^(clinical_pathology|laboratory)$"];);out center tags 60;'
+    photon_params = [
+        ("q", "clinic"), ("lat", str(lat)), ("lon", str(lon)),
+        ("zoom", "15"), ("limit", "50"), ("lang", "en"),
+        ("location_bias_scale", "0.2"),
+        ("osm_tag", "amenity:clinic"), ("osm_tag", "amenity:hospital"),
+        ("osm_tag", "amenity:doctors"), ("osm_tag", "healthcare:clinic"),
+        ("osm_tag", "healthcare:hospital"), ("osm_tag", "healthcare:doctor"),
+        ("osm_tag", "healthcare:laboratory"), ("osm_tag", "healthcare:diagnostic_centre"),
+    ]
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=8.0), headers={"User-Agent": "ParaSightAI/0.2 (https://doomsdayhackathon.vercel.app)"}) as client:
-            response = await client.post("https://overpass-api.de/api/interpreter", data={"data": overpass_query})
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), headers={"User-Agent": "ParaSightAI/0.2 (https://doomsdayhackathon.vercel.app)", "Accept-Language": "en"}) as client:
+            response = await client.get("https://photon.komoot.io/api/", params=photon_params)
             response.raise_for_status()
-            elements = response.json().get("elements", [])
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="Nearby facility search is unavailable. Try again shortly.")
+            features = response.json().get("features", [])
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(status_code=502, detail="Nearby clinic search is unavailable. Please try again shortly.")
 
+    supported = {"clinic", "hospital", "doctor", "doctors", "laboratory", "diagnostic_centre"}
     places = []
     seen = set()
-    for element in elements:
-        tags = element.get("tags", {})
-        raw_lat = element.get("lat", (element.get("center") or {}).get("lat"))
-        raw_lon = element.get("lon", (element.get("center") or {}).get("lon"))
-        if not raw_lat or not raw_lon or not tags.get("name"):
+    for feature in features:
+        props = feature.get("properties") or {}
+        coords = (feature.get("geometry") or {}).get("coordinates") or []
+        if len(coords) < 2 or not props.get("name"):
             continue
-        identity = f"{element.get('type')}:{element.get('id')}"
+        category = str(props.get("osm_value") or props.get("type") or "medical facility").replace("_", " ")
+        if category.replace(" ", "_").lower() not in supported:
+            continue
+        place_lon, place_lat = float(coords[0]), float(coords[1])
+        distance = distance_km(lat, lon, place_lat, place_lon)
+        if distance > 7:
+            continue
+        name = str(props["name"]).strip()
+        if name.casefold() in supported or name.casefold() in {"healthcare", "medical centre", "medical center"}:
+            continue
+        identity = f"{props.get('osm_type', 'osm')}:{props.get('osm_id', name.casefold())}:{place_lat:.5f}:{place_lon:.5f}"
         if identity in seen:
             continue
         seen.add(identity)
-        place_lat, place_lon = float(raw_lat), float(raw_lon)
-        category = tags.get("healthcare") or tags.get("amenity") or tags.get("healthcare:speciality") or "medical facility"
-        address = ", ".join(filter(None, [tags.get("addr:housenumber"), tags.get("addr:street"), tags.get("addr:suburb"), tags.get("addr:city")]))
-        places.append({"id": identity, "name": tags.get("name"), "type": category.replace("_", " "), "address": address or "Address not listed in OpenStreetMap", "lat": place_lat, "lon": place_lon, "phone": tags.get("phone") or tags.get("contact:phone") or "", "hours": tags.get("opening_hours") or "", "distance": round(distance_km(lat, lon, place_lat, place_lon), 2)})
+        address = ", ".join(filter(None, [props.get("housenumber"), props.get("street"), props.get("district"), props.get("city"), props.get("state"), props.get("postcode"), props.get("country")]))
+        places.append({"id": identity, "name": name, "type": category, "address": address or "Address not listed in OpenStreetMap", "lat": place_lat, "lon": place_lon, "phone": props.get("phone") or "", "hours": props.get("opening_hours") or "", "distance": round(distance, 2)})
     places.sort(key=lambda item: item["distance"])
     result = {"center": {"lat": lat, "lon": lon}, "centerName": center_name, "places": places}
     place_cache[cache_key] = (time.monotonic() + 3600, result)
