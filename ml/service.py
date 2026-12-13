@@ -1,6 +1,7 @@
 import io
 import os
 import asyncio
+import base64
 import hmac
 import math
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import torch
+import torch.nn.functional as F
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from PIL import Image, UnidentifiedImageError
@@ -245,6 +247,48 @@ def health():
     return {"ok": model is not None, "model_loaded": model is not None}
 
 
+def gradcam_overlay(tensor: torch.Tensor, model_input: Image.Image) -> str | None:
+    """Return a Grad-CAM overlay for the parasitized-class score, if distinct."""
+    captured: dict[str, torch.Tensor] = {}
+
+    def capture_activation(_module, _inputs, output):
+        captured["activation"] = output
+        output.register_hook(lambda gradient: captured.__setitem__("gradient", gradient))
+
+    handle = model.features[14].register_forward_hook(capture_activation)
+    try:
+        model.zero_grad(set_to_none=True)
+        with torch.enable_grad():
+            logit = model(tensor.detach().requires_grad_(True))
+            logit.sum().backward()
+        activation = captured.get("activation")
+        gradient = captured.get("gradient")
+        if activation is None or gradient is None:
+            return None
+        channel_weights = gradient.mean(dim=(2, 3), keepdim=True)
+        cam = F.relu((channel_weights * activation).sum(dim=1, keepdim=True))
+        cam = F.interpolate(cam, size=(SIZE, SIZE), mode="bilinear", align_corners=False)[0, 0]
+        low, high = cam.min(), cam.max()
+        if not torch.isfinite(cam).all() or float(high - low) < 1e-8:
+            return None
+        heat = ((cam - low) / (high - low)).detach().cpu().numpy()
+        # Warm colors show relative influence on the positive-class score.
+        red = np.clip((heat - 0.20) / 0.80, 0, 1) * 255
+        green = np.clip((heat - 0.45) / 0.55, 0, 1) * 170
+        blue = np.zeros_like(heat)
+        alpha = np.clip((heat - 0.20) / 0.80, 0, 1) * 150
+        rgba = np.stack([red, green, blue, alpha], axis=-1).astype(np.uint8)
+        base = model_input.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR).convert("RGBA")
+        overlay = Image.fromarray(rgba, mode="RGBA")
+        combined = Image.alpha_composite(base, overlay).resize((256, 256), Image.Resampling.NEAREST)
+        output = io.BytesIO()
+        combined.save(output, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+    finally:
+        handle.remove()
+        model.zero_grad(set_to_none=True)
+
+
 @app.post("/predict")
 async def predict(file: UploadFile = File(...), x_api_key: str | None = Header(default=None)):
     expected_key = os.getenv("MODEL_API_KEY")
@@ -259,19 +303,24 @@ async def predict(file: UploadFile = File(...), x_api_key: str | None = Header(d
         raise HTTPException(status_code=413, detail="Image must be 3 MB or smaller.")
     try:
         with Image.open(io.BytesIO(content)) as image:
-            image = image.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR)
+            model_input = image.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR)
+            image = model_input
             array = np.asarray(image, dtype=np.float32) / 127.5 - 1.0
     except (UnidentifiedImageError, OSError):
         raise HTTPException(status_code=400, detail="The uploaded file is not a readable image.")
     tensor = torch.from_numpy(array.transpose(2, 0, 1).copy()).unsqueeze(0)
     with torch.inference_mode():
         probability = float(torch.sigmoid(model(tensor)).item())
+    explanation_image = gradcam_overlay(tensor, model_input)
     is_flagged = probability >= threshold
     return {
         "result": "possible_parasites_detected" if is_flagged else "no_parasites_flagged_in_sample",
         "probability_parasitized": round(probability, 4),
         "confidence": round(probability if is_flagged else 1 - probability, 4),
         "threshold": round(threshold, 4),
+        "explanation_method": "Grad-CAM",
+        "explanation_image": explanation_image,
+        "explanation_note": "Warm areas show approximate image regions that influenced the parasitized-class score. They are not parasite outlines or a confirmed detection location.",
         "human_review_required": True,
         "disclaimer": "Research prototype for screening support only. This is not a diagnosis; confirm with a qualified laboratory professional and an approved malaria test.",
     }
