@@ -11,6 +11,13 @@ function getCookie(req) {
 function reply(res, status, body) { return res.status(status).json(body); }
 
 async function ensureTables(sql) {
+  await sql.query(`CREATE TABLE IF NOT EXISTS parasight_user_profiles (
+    user_id BIGINT PRIMARY KEY REFERENCES parasight_users(id) ON DELETE CASCADE,
+    phone TEXT NOT NULL DEFAULT '', birth_date DATE, gender TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '', blood_group TEXT NOT NULL DEFAULT '',
+    emergency_contact TEXT NOT NULL DEFAULT '', allergies TEXT NOT NULL DEFAULT '',
+    photo_data TEXT NOT NULL DEFAULT '', updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
   await sql.query(`CREATE TABLE IF NOT EXISTS parasight_doctor_profiles (
     user_id BIGINT PRIMARY KEY REFERENCES parasight_users(id) ON DELETE CASCADE,
     specialty TEXT NOT NULL, license_number TEXT NOT NULL, clinic TEXT NOT NULL,
@@ -55,11 +62,12 @@ export default async function handler(req, res) {
     const body = req.body || {};
 
     if (req.method === 'GET' && action === 'directory') {
-      const doctors = await sql.query(`SELECT u.id,u.name,p.specialty,p.clinic,p.bio,p.verification_status,p.experience_years,p.consultation_fee,
+      const doctors = await sql.query(`SELECT u.id,u.name,p.specialty,p.clinic,p.bio,p.verification_status,p.experience_years,p.consultation_fee,up.photo_data,
         COALESCE((SELECT AVG(r.stars) FROM parasight_doctor_ratings r WHERE r.doctor_id=u.id),0) AS rating,
         (SELECT COUNT(*) FROM parasight_doctor_ratings r WHERE r.doctor_id=u.id) AS rating_count,
         s.id AS slot_id,s.starts_at,s.duration_minutes
         FROM parasight_doctor_profiles p JOIN parasight_users u ON u.id=p.user_id
+        LEFT JOIN parasight_user_profiles up ON up.user_id=u.id
         LEFT JOIN LATERAL (
           SELECT slot.id,slot.starts_at,slot.duration_minutes FROM parasight_doctor_slots slot
           WHERE slot.doctor_id=u.id AND slot.starts_at>NOW()
@@ -69,7 +77,7 @@ export default async function handler(req, res) {
         ORDER BY u.name,s.starts_at LIMIT 500`);
       const grouped = new Map();
       for (const row of doctors) {
-        const doctor = grouped.get(String(row.id)) || { id: row.id, name: row.name, specialty: row.specialty, clinic: row.clinic, bio: row.bio, verificationStatus: row.verification_status, experienceYears: row.experience_years, consultationFee: Number(row.consultation_fee), rating: Number(row.rating), ratingCount: Number(row.rating_count), slots: [] };
+        const doctor = grouped.get(String(row.id)) || { id: row.id, name: row.name, specialty: row.specialty, clinic: row.clinic, bio: row.bio, photoData: row.photo_data, verificationStatus: row.verification_status, experienceYears: row.experience_years, consultationFee: Number(row.consultation_fee), rating: Number(row.rating), ratingCount: Number(row.rating_count), slots: [] };
         if (row.slot_id) doctor.slots.push({ id: row.slot_id, startsAt: row.starts_at, durationMinutes: row.duration_minutes });
         grouped.set(String(row.id), doctor);
       }

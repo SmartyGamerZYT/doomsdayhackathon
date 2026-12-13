@@ -13,7 +13,7 @@ export default async function handler(req, res) {
   try {
     const form = new FormData();
     form.append('file', new Blob([bytes], { type: match[1] }), 'smear-image');
-    const response = await fetch(`${modelUrl}/predict`, { method: 'POST', headers: { 'X-API-Key': modelKey }, body: form, signal: AbortSignal.timeout(25000) });
+    const response = await fetch(`${modelUrl}/predict`, { method: 'POST', headers: { 'X-API-Key': modelKey }, body: form, signal: AbortSignal.timeout(55000) });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) return res.status(response.status).json({ error: data.detail || 'The screening service could not process this image.' });
     const report = {

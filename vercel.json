@@ -6,6 +6,7 @@
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
   "functions": {
-    "api/places.js": { "maxDuration": 60 }
+    "api/places.js": { "maxDuration": 60 },
+    "api/screen.js": { "maxDuration": 60 }
   }
 }
