@@ -16,9 +16,9 @@ function MapClickHandler({ onPick }) {
 
 export default function ClinicFinder({ onBook }) {
   const [query, setQuery] = useState('');
-  const [center, setCenter] = useState(null);
+  const [center, setCenter] = useState({ lat: 20.5937, lon: 78.9629 });
   const [places, setPlaces] = useState([]);
-  const [centerName, setCenterName] = useState('');
+  const [centerName, setCenterName] = useState('India');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [suggestions, setSuggestions] = useState([]);
